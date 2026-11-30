@@ -26,6 +26,13 @@ internal static class TouchInputPatch
     private static Vector2 _lastPosition;
     private static bool _touchPressed;
     private static bool _touchInputActive;
+    private static bool _touchMouseSourceActive;
+    private static bool _nativeMouseDetected;
+    private static bool _nativeMouseForCurrentFrame;
+    private static bool _sdlTouchMouseForCurrentFrame;
+    private static bool _hasPreviousNativeMouseState;
+    private static MouseState _previousNativeMouseState;
+    private static MouseState _touchMouseState;
     private static long _activeTouchDevice;
     private static TouchLocation[] _touches = Array.Empty<TouchLocation>();
     private static TouchLocation[] _previousTouches = Array.Empty<TouchLocation>();
@@ -44,6 +51,10 @@ internal static class TouchInputPatch
     public static void Apply(List<IDisposable> hooks, Assembly tModLoaderAssembly)
     {
         const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+        // Keep SDL's mouse and finger streams separate. Terraria touch is adapted
+        // through TouchPanel below, while physical mice stay on FNA's normal path.
+        SDL2.SDL.SDL_SetHint("SDL_TOUCH_MOUSE_EVENTS", "0");
+        SDL2.SDL.SDL_SetHint("SDL_MOUSE_TOUCH_EVENTS", "0");
         var platform = typeof(TouchPanel).Assembly.GetType("Microsoft.Xna.Framework.SDL2_FNAPlatform", true)!;
         _touches = (TouchLocation[])typeof(TouchPanel).GetField("touches", flags)!.GetValue(null)!;
         _previousTouches = new TouchLocation[_touches.Length];
@@ -56,19 +67,16 @@ internal static class TouchInputPatch
         hooks.Add(new Hook(typeof(FrameworkDispatcher).GetMethod("Update", flags)!,
             (Action<Action>)DispatcherHook));
         Skip(platform.GetMethod("OnIsMouseVisibleChanged", flags)!, () => HideNativeCursorPrefix());
-        Skip(typeof(PlayerInput).GetMethod("MouseInput", flags)!, () => PlayerInputMouseInputPrefix());
+        hooks.Add(new RuntimeMethodHook(typeof(PlayerInput).GetMethod("MouseInput", flags)!, (_, next) =>
+            PlayerInputMouseInput(next)));
         var getState = typeof(Mouse).GetMethod("GetState", flags, null, Type.EmptyTypes, null)!;
-        hooks.Add(new RuntimeMethodHook(getState, (_, _) =>
-        {
-            var state = default(MouseState);
-            MouseGetStatePostfix(ref state);
-            return state;
-        }));
+        hooks.Add(new RuntimeMethodHook(getState, (_, next) => MouseGetState(next)));
         foreach (var type in new[] { typeof(Main), typeof(Terraria.Utils) })
             foreach (var method in type.GetMethods(flags).Where(method =>
                 method.Name is "DrawCursor" or "DrawCursorSingle" or "DrawInterface_36_Cursor"))
                 hooks.Add(new RuntimeMethodHook(method, (_, next) =>
                     AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var visible) && visible
+                        && !(AppContext.TryGetSwitch("MobileLauncher.NativeMouseActive", out var native) && native)
                         ? next() : null));
         Patcher.Log($"Adapter applied; native contacts -> FNA -> MobileJoystick; capacity={_touches.Length}.");
     }
@@ -191,14 +199,26 @@ internal static class TouchInputPatch
         return 0;
     }
 
-    public static bool PlayerInputMouseInputPrefix()
+    private static object? PlayerInputMouseInput(Func<object?> next)
     {
         try
         {
             _mouseInputCalls++;
             if (_mouseInputCalls == 1) Patcher.Log("Terraria input hook running.");
+            _nativeMouseForCurrentFrame = false;
+            _sdlTouchMouseForCurrentFrame = false;
             var trackpad = AppContext.GetData("MobileLauncher.TrackpadInput") as Func<(Vector2 Position, bool Pressed)?>;
             var pointer = trackpad?.Invoke();
+            bool sdlTouchMouse = AppContext.TryGetSwitch("MobileLauncher.SdlTouchMouseActive", out var sdlMouse) && sdlMouse;
+            _sdlTouchMouseForCurrentFrame = sdlTouchMouse;
+            if (sdlTouchMouse)
+            {
+                _touchMouseSourceActive = false;
+                _ = Mouse.GetState();
+                SetNativeMouseSource(true);
+                return next();
+            }
+
             if (pointer is { } sample)
             {
                 _primaryFingerId = NO_FINGER;
@@ -210,9 +230,21 @@ internal static class TouchInputPatch
             {
                 _touchInputActive = TryReadTouch(out _, out _);
             }
+
+            // Poll SDL's real mouse state once before choosing the current input
+            // source. Ignore any mouse changes while a finger/trackpad owns input.
+            _touchMouseSourceActive = pointer.HasValue || _touchInputActive;
+            if (!_touchMouseSourceActive) _ = Mouse.GetState();
+
+            if (!_touchMouseSourceActive && _nativeMouseDetected)
+            {
+                SetNativeMouseSource(true);
+                return next();
+            }
+
+            SetNativeMouseSource(false);
             var position = _lastPosition;
             var pressed = _touchPressed;
-            SDL2.SDL.SDL_ShowCursor(0);
             ApplyTouchToPlayerInput(position, pressed, pointer.HasValue);
             if (pressed) _pressedSamples++; else _releasedSamples++;
             bool edge = pressed != _lastDiagnosticPressed;
@@ -223,7 +255,7 @@ internal static class TouchInputPatch
                 $"rawScale={PlayerInput.RawMouseScale}, mouse={PlayerInput.MouseInfo.X},{PlayerInput.MouseInfo.Y}, " +
                 $"keys=[{string.Join(",", PlayerInput.MouseKeys)}], gameActive={Main.instance?.IsActive}, " +
                 $"menu={Main.gameMenu}/{Main.menuMode}, screen={Main.screenWidth}x{Main.screenHeight}", edge);
-            return false;
+            return null;
         }
         catch (Exception ex)
         {
@@ -232,7 +264,7 @@ internal static class TouchInputPatch
             PlayerInput.MouseInfoOld = PlayerInput.MouseInfo;
             PlayerInput.MouseInfo = default;
             ReportError("Touch adapter failed; mouse fallback is disabled", ex);
-            return false;
+            return null;
         }
     }
 
@@ -249,20 +281,49 @@ internal static class TouchInputPatch
             $"gameActive={Main.instance?.IsActive}, menu={Main.gameMenu}/{Main.menuMode}", edge);
     }
 
-    public static void MouseGetStatePostfix(ref MouseState __result)
+    private static object MouseGetState(Func<object?> next)
     {
-        // Mod touch mode stays in control even on idle/error frames. SDL mouse
-        // input is available only after explicitly selecting SDL touch mode.
-        __result = new MouseState(
-            (int)_lastPosition.X,
-            (int)_lastPosition.Y,
-            0,
-            _touchPressed ? ButtonState.Pressed : ButtonState.Released,
-            ButtonState.Released,
-            ButtonState.Released,
-            ButtonState.Released,
-            ButtonState.Released
-        );
+        var native = (MouseState)next()!;
+        ObserveNativeMouse(native);
+        return _touchMouseSourceActive || (!_nativeMouseForCurrentFrame && !_nativeMouseDetected)
+            ? _touchMouseState
+            : native;
+    }
+
+    private static void ObserveNativeMouse(MouseState state)
+    {
+        if (_hasPreviousNativeMouseState)
+        {
+            bool changed = state.X != _previousNativeMouseState.X
+                || state.Y != _previousNativeMouseState.Y
+                || state.ScrollWheelValue != _previousNativeMouseState.ScrollWheelValue
+                || state.LeftButton != _previousNativeMouseState.LeftButton
+                || state.MiddleButton != _previousNativeMouseState.MiddleButton
+                || state.RightButton != _previousNativeMouseState.RightButton
+                || state.XButton1 != _previousNativeMouseState.XButton1
+                || state.XButton2 != _previousNativeMouseState.XButton2;
+            if (!_touchMouseSourceActive && !_sdlTouchMouseForCurrentFrame && changed) _nativeMouseDetected = true;
+        }
+        else if (!_touchMouseSourceActive && !_sdlTouchMouseForCurrentFrame && HasPressedButton(state))
+        {
+            _nativeMouseDetected = true;
+        }
+
+        _previousNativeMouseState = state;
+        _hasPreviousNativeMouseState = true;
+    }
+
+    private static bool HasPressedButton(MouseState state) =>
+        state.LeftButton == ButtonState.Pressed || state.MiddleButton == ButtonState.Pressed
+        || state.RightButton == ButtonState.Pressed || state.XButton1 == ButtonState.Pressed
+        || state.XButton2 == ButtonState.Pressed;
+
+    private static void SetNativeMouseSource(bool active)
+    {
+        _nativeMouseForCurrentFrame = active;
+        AppContext.SetSwitch("MobileLauncher.NativeMouseActive", active);
+        bool visible = active && AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var show) && show;
+        SDL2.SDL.SDL_ShowCursor(visible ? 1 : 0);
     }
 
     public static bool HideGameCursorPrefix()
@@ -283,7 +344,9 @@ internal static class TouchInputPatch
 
     public static bool HideNativeCursorPrefix()
     {
-        SDL2.SDL.SDL_ShowCursor(0);
+        bool visible = _nativeMouseForCurrentFrame
+            && AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var show) && show;
+        SDL2.SDL.SDL_ShowCursor(visible ? 1 : 0);
         return false;
     }
 
@@ -363,6 +426,15 @@ internal static class TouchInputPatch
 
         PlayerInput.MouseInfoOld = oldMouse;
         PlayerInput.MouseInfo = mouseState;
+        _touchMouseState = new MouseState(
+            (int)position.X,
+            (int)position.Y,
+            0,
+            pressed ? ButtonState.Pressed : ButtonState.Released,
+            ButtonState.Released,
+            ButtonState.Released,
+            ButtonState.Released,
+            ButtonState.Released);
 
         var changed = scaledX != oldMouse.X || scaledY != oldMouse.Y || mouseState.LeftButton != oldMouse.LeftButton;
         if (changed || relative)
@@ -407,6 +479,9 @@ internal static class TouchInputPatch
         _lastPosition = default;
         _touchPressed = false;
         _touchInputActive = false;
+        _touchMouseSourceActive = false;
+        _sdlTouchMouseForCurrentFrame = false;
+        SetNativeMouseSource(false);
     }
 
     private static void ReportPolling(long device, int fingers)
@@ -444,3 +519,4 @@ internal static class TouchInputPatch
         Patcher.Log($"{message}: {error}");
     }
 }
+
