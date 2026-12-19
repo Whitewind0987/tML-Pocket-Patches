@@ -55,6 +55,7 @@ internal static class TouchInputPatch
         // through TouchPanel below, while physical mice stay on FNA's normal path.
         SDL2.SDL.SDL_SetHint("SDL_TOUCH_MOUSE_EVENTS", "0");
         SDL2.SDL.SDL_SetHint("SDL_MOUSE_TOUCH_EVENTS", "0");
+        SDL2.SDL.SDL_ShowCursor(0);
         var platform = typeof(TouchPanel).Assembly.GetType("Microsoft.Xna.Framework.SDL2_FNAPlatform", true)!;
         _touches = (TouchLocation[])typeof(TouchPanel).GetField("touches", flags)!.GetValue(null)!;
         _previousTouches = new TouchLocation[_touches.Length];
@@ -76,7 +77,6 @@ internal static class TouchInputPatch
                 method.Name is "DrawCursor" or "DrawCursorSingle" or "DrawInterface_36_Cursor"))
                 hooks.Add(new RuntimeMethodHook(method, (_, next) =>
                     AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var visible) && visible
-                        && !(AppContext.TryGetSwitch("MobileLauncher.NativeMouseActive", out var native) && native)
                         ? next() : null));
         Patcher.Log($"Adapter applied; native contacts -> FNA -> MobileJoystick; capacity={_touches.Length}.");
     }
@@ -215,7 +215,7 @@ internal static class TouchInputPatch
             {
                 _touchMouseSourceActive = false;
                 _ = Mouse.GetState();
-                SetNativeMouseSource(true);
+                _nativeMouseForCurrentFrame = true;
                 return next();
             }
 
@@ -238,11 +238,10 @@ internal static class TouchInputPatch
 
             if (!_touchMouseSourceActive && _nativeMouseDetected)
             {
-                SetNativeMouseSource(true);
+                _nativeMouseForCurrentFrame = true;
                 return next();
             }
 
-            SetNativeMouseSource(false);
             var position = _lastPosition;
             var pressed = _touchPressed;
             ApplyTouchToPlayerInput(position, pressed, pointer.HasValue);
@@ -318,21 +317,6 @@ internal static class TouchInputPatch
         || state.RightButton == ButtonState.Pressed || state.XButton1 == ButtonState.Pressed
         || state.XButton2 == ButtonState.Pressed;
 
-    private static void SetNativeMouseSource(bool active)
-    {
-        _nativeMouseForCurrentFrame = active;
-        UpdateSystemCursor();
-    }
-
-    private static void UpdateSystemCursor()
-    {
-        // Preserve SDL input for simulated touch, but let Terraria draw its cursor.
-        bool useSystemCursor = _nativeMouseForCurrentFrame && !_sdlTouchMouseForCurrentFrame;
-        AppContext.SetSwitch("MobileLauncher.NativeMouseActive", useSystemCursor);
-        bool visible = useSystemCursor && AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var show) && show;
-        SDL2.SDL.SDL_ShowCursor(visible ? 1 : 0);
-    }
-
     public static bool HideGameCursorPrefix()
     {
         SDL2.SDL.SDL_ShowCursor(0);
@@ -351,7 +335,7 @@ internal static class TouchInputPatch
 
     public static bool HideNativeCursorPrefix()
     {
-        UpdateSystemCursor();
+        SDL2.SDL.SDL_ShowCursor(0);
         return false;
     }
 
@@ -486,7 +470,7 @@ internal static class TouchInputPatch
         _touchInputActive = false;
         _touchMouseSourceActive = false;
         _sdlTouchMouseForCurrentFrame = false;
-        SetNativeMouseSource(false);
+        _nativeMouseForCurrentFrame = false;
     }
 
     private static void ReportPolling(long device, int fingers)
