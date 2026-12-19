@@ -321,8 +321,15 @@ internal static class TouchInputPatch
     private static void SetNativeMouseSource(bool active)
     {
         _nativeMouseForCurrentFrame = active;
-        AppContext.SetSwitch("MobileLauncher.NativeMouseActive", active);
-        bool visible = active && AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var show) && show;
+        UpdateSystemCursor();
+    }
+
+    private static void UpdateSystemCursor()
+    {
+        // Preserve SDL input for simulated touch, but let Terraria draw its cursor.
+        bool useSystemCursor = _nativeMouseForCurrentFrame && !_sdlTouchMouseForCurrentFrame;
+        AppContext.SetSwitch("MobileLauncher.NativeMouseActive", useSystemCursor);
+        bool visible = useSystemCursor && AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var show) && show;
         SDL2.SDL.SDL_ShowCursor(visible ? 1 : 0);
     }
 
@@ -344,9 +351,7 @@ internal static class TouchInputPatch
 
     public static bool HideNativeCursorPrefix()
     {
-        bool visible = _nativeMouseForCurrentFrame
-            && AppContext.TryGetSwitch("MobileLauncher.ShowMouseCursor", out var show) && show;
-        SDL2.SDL.SDL_ShowCursor(visible ? 1 : 0);
+        UpdateSystemCursor();
         return false;
     }
 
